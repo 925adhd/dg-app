@@ -324,7 +324,8 @@
   // ---------- Spend & save deals ----------
   // Cart-level offers like "Save $5 when you spend $25 on select items".
   // Each deal covers a chosen set of items and splits its savings across them.
-  const SPEND_MODES = ['spend', 'qty', 'free'];
+  const SPEND_MODES = ['spend', 'qty', 'bundle', 'free'];
+  const REPEAT_OFF = ['qty', 'bundle'];
   const SPEND_KINDS = {
     sale: 'Instant Savings / store offer',
     dg: 'DG coupon',
@@ -343,7 +344,7 @@
     const split = data.split === 'even' ? 'even' : 'price';
     const mode = SPEND_MODES.includes(data.mode) ? data.mode : 'spend';
     const reward = data.reward === 'other' ? 'other' : 'same';
-    const repeat = data.repeat !== undefined ? data.repeat !== false : mode !== 'qty';
+    const repeat = data.repeat !== undefined ? data.repeat !== false : !REPEAT_OFF.includes(mode);
     row.dataset.mode = mode;
     row.dataset.reward = reward;
     row.dataset.rewardSelected = JSON.stringify(Array.isArray(data.rewardItems) ? data.rewardItems : []);
@@ -359,19 +360,20 @@
           <select class="s-mode">
             <option value="spend" ${mode === 'spend' ? 'selected' : ''}>Spend $X, save $</option>
             <option value="qty" ${mode === 'qty' ? 'selected' : ''}>Buy any X items, save $</option>
+            <option value="bundle" ${mode === 'bundle' ? 'selected' : ''}>Any X items for $ (3 for $10)</option>
             <option value="free" ${free ? 'selected' : ''}>Buy any X items, get Y free</option>
           </select>
         </label>
         <label class="field field-narrow s-amount-field" ${free ? 'hidden' : ''}>
-          <span class="field-label">Save</span>
-          <div class="unit-input"><span class="unit">$</span><input type="number" class="s-amount" min="0" step="0.01" placeholder="5.00" value="${data.amount ?? ''}"></div>
+          <span class="field-label s-amount-label">${mode === 'bundle' ? 'For' : 'Save'}</span>
+          <div class="unit-input"><span class="unit">$</span><input type="number" class="s-amount" min="0" step="0.01" placeholder="${mode === 'bundle' ? '10.00' : '5.00'}" value="${data.amount ?? ''}"></div>
         </label>
         <label class="field field-narrow s-threshold-field" ${mode !== 'spend' ? 'hidden' : ''}>
           <span class="field-label">When you spend</span>
           <div class="unit-input"><span class="unit">$</span><input type="number" class="s-threshold" min="0" step="0.01" placeholder="25.00" value="${data.threshold ?? ''}"></div>
         </label>
         <label class="field field-narrow s-count-field" ${mode === 'spend' ? 'hidden' : ''}>
-          <span class="field-label s-count-label">${free ? 'Buy any' : 'When you buy any'}</span>
+          <span class="field-label s-count-label">${free || mode === 'bundle' ? 'Buy any' : 'When you buy any'}</span>
           <div class="unit-input"><input type="number" class="s-count" min="1" step="1" inputmode="numeric" placeholder="2" value="${data.count ?? ''}"><span class="unit">items</span></div>
         </label>
         <label class="field field-narrow s-get-field" ${free ? '' : 'hidden'}>
@@ -389,7 +391,7 @@
           <span class="field-label">Counts as</span>
           <select class="s-kind">${Object.entries(SPEND_KINDS).map(([v, l]) => `<option value="${v}" ${v === kind ? 'selected' : ''}>${l}</option>`).join('')}</select>
         </label>
-        <label class="field field-narrow s-split-field" ${free ? 'hidden' : ''}>
+        <label class="field field-narrow s-split-field" ${free || mode === 'bundle' ? 'hidden' : ''}>
           <span class="field-label">Split savings</span>
           <select class="s-split">
             <option value="price" ${split === 'price' ? 'selected' : ''}>By price</option>
@@ -418,6 +420,7 @@
   }
 
   function repeatText(mode) {
+    if (mode === 'bundle') return 'Repeats for each full set (buy 6, get two sets at the deal price) — leave off for a one-time coupon';
     if (mode === 'free') return 'Repeats for each full set (buy 4, get 2 free) — leave off if it’s limit one';
     return mode === 'qty'
       ? 'Repeats for each full set (buy 2× the items, save 2×) — leave off for a one-time coupon'
@@ -438,24 +441,26 @@
     $('.s-amount-field', row).hidden = free;
     $('.s-threshold-field', row).hidden = mode !== 'spend';
     $('.s-count-field', row).hidden = mode === 'spend';
-    $('.s-count-label', row).textContent = free ? 'Buy any' : 'When you buy any';
+    $('.s-count-label', row).textContent = free || mode === 'bundle' ? 'Buy any' : 'When you buy any';
+    $('.s-amount-label', row).textContent = mode === 'bundle' ? 'For' : 'Save';
+    $('.s-amount', row).placeholder = mode === 'bundle' ? '10.00' : '5.00';
     $('.s-get-field', row).hidden = !free;
     $('.s-reward-field', row).hidden = !free;
-    $('.s-split-field', row).hidden = free;
+    $('.s-split-field', row).hidden = free || mode === 'bundle';
     $('.s-reward-block', row).hidden = !(free && reward === 'other');
     $('.spend-items-label', row).textContent = itemsLabel(mode, reward);
     $('.s-repeat-text', row).textContent = repeatText(mode);
   }
 
-  // Switching deal type swaps in that type's boxes. Item-count coupons are
-  // usually one per transaction, so repeat starts off; get-free offers are
-  // usually store offers that repeat.
+  // Switching deal type swaps in that type's boxes. Item-count and bundle
+  // price coupons are usually one per transaction, so repeat starts off;
+  // get-free offers are usually store offers that repeat.
   spendList.addEventListener('change', (e) => {
     const row = e.target.closest('.spend-row');
     if (!row) return;
     if (e.target.classList.contains('s-mode')) {
       const mode = e.target.value;
-      $('.s-repeat', row).checked = mode !== 'qty';
+      $('.s-repeat', row).checked = !REPEAT_OFF.includes(mode);
       if (mode === 'free') $('.s-kind', row).value = 'sale';
       syncSpendModeUI(row);
     } else if (e.target.classList.contains('s-reward')) {
@@ -585,6 +590,7 @@
 
   function spendLabel(d) {
     const offer = (d.mode === 'free' ? `Buy ${d.count} Get ${d.getCount} Free`
+      : d.mode === 'bundle' ? `${d.count} for $${d.amount.toFixed(2)}`
       : d.mode === 'qty' ? `Save $${d.amount.toFixed(2)} on any ${d.count}` : `Save $${d.amount.toFixed(2)} on $${d.threshold.toFixed(2)}`)
       + (d.times > 1 ? ` (×${d.times})` : '');
     return (d.name ? `${d.name}: ${offer}` : offer) + (SLOT_SUFFIX[d.kind] ?? '');
@@ -595,8 +601,8 @@
   // never pushing an item below $0. `field` is the running price to reduce.
   function applySpendDeals(deals, kind, items, field) {
     deals.filter((d) => d.kind === kind && d.qualifies).forEach((d) => {
-      // Get-free deals already know which items' units come free.
-      if (d.mode === 'free') {
+      // Get-free and bundle price deals already know what each item gets off.
+      if (d.mode === 'free' || d.mode === 'bundle') {
         let given = 0;
         items.forEach((i) => {
           const amount = round2(Math.min(d.freeAllocs.get(i.uid) || 0, i[field]));
@@ -926,6 +932,37 @@
     d.earned = round2(Array.from(d.freeAllocs.values()).reduce((s, v) => s + v, 0));
   }
 
+  // "Any X items for $Y" across mixed items ("3 for $10" on any Gain).
+  // Each full set of X units costs $Y; the priciest units go into the sets
+  // first, so leftover units are the cheap ones at full price. A set's
+  // savings are split across its units by price.
+  function qualifyBundleDeal(d, shelfItems) {
+    const members = shelfItems.filter((i) => d.itemUids.includes(i.uid));
+    const units = members
+      .flatMap((i) => Array.from({ length: i.qty }, () => ({ uid: i.uid, price: i.qty ? i.shelf / i.qty : 0 })))
+      .sort((a, b) => b.price - a.price);
+    d.memberCount = members.length;
+    d.units = units.length;
+    d.freeAllocs = new Map();
+    d.capped = false;
+    d.overpriced = false;
+    const valid = d.count > 0 && d.amount > 0 && members.length > 0;
+    const fullSets = valid ? Math.floor(d.units / d.count) : 0;
+    d.times = d.repeat ? fullSets : Math.min(1, fullSets);
+    d.qualifies = d.times > 0;
+    for (let n = 0; n < d.times; n += 1) {
+      const set = units.slice(n * d.count, (n + 1) * d.count);
+      const setTotal = set.reduce((t, u) => t + u.price, 0);
+      const off = round2(setTotal - d.amount);
+      if (off <= 0) { d.overpriced = true; continue; }
+      set.forEach((u) => {
+        d.freeAllocs.set(u.uid, (d.freeAllocs.get(u.uid) || 0) + off * (u.price / setTotal));
+      });
+    }
+    d.freeAllocs.forEach((v, k) => d.freeAllocs.set(k, round2(v)));
+    d.earned = round2(Array.from(d.freeAllocs.values()).reduce((t, v) => t + v, 0));
+  }
+
   function calculate() {
     const basket = getBasketConfig();
     const rawItems = readItems().filter((it) => !it.hidden);
@@ -958,6 +995,7 @@
     // after sale prices and store offer deals — before any coupons.
     spendDeals.forEach((d) => {
       if (d.mode === 'free') { qualifyFreeDeal(d, shelfItems); return; }
+      if (d.mode === 'bundle') { qualifyBundleDeal(d, shelfItems); return; }
       const members = shelfItems.filter((i) => d.itemUids.includes(i.uid));
       d.memberCount = members.length;
       d.spend = round2(members.reduce((s, i) => s + i.shelf, 0));
@@ -1113,6 +1151,7 @@
       const el = $('.spend-status', d.el);
       el.hidden = false;
       if (d.mode === 'free') { renderFreeStatus(d, el); return; }
+      if (d.mode === 'bundle') { renderBundleStatus(d, el); return; }
       const qty = d.mode === 'qty';
       const plural = (n) => `${n} item${n === 1 ? '' : 's'}`;
       const more = (n) => `${n} more item${n === 1 ? '' : 's'}`;
@@ -1137,6 +1176,32 @@
         el.className = 'threshold-status spend-status unmet';
       }
     });
+  }
+
+  function renderBundleStatus(d, el) {
+    const moreItems = (n) => `${n} more item${n === 1 ? '' : 's'}`;
+    let text;
+    let met = false;
+    if (d.count <= 0 || d.amount <= 0) {
+      text = 'Enter how many items and the deal price.';
+    } else if (!d.memberCount) {
+      text = 'Tick the items in this deal.';
+    } else if (d.qualifies && d.earned <= 0) {
+      text = `These ${d.count} items already cost ${money(d.amount)} or less, so the deal saves nothing.`;
+    } else if (d.qualifies) {
+      met = true;
+      const left = d.units - d.times * d.count;
+      const next = !d.repeat ? ''
+        : ` Add ${moreItems(d.count * (d.times + 1) - d.units)} for another set at ${money(d.amount)}.`;
+      text = `Qualified — ${d.times > 1 ? `${d.times} sets of ${d.count}` : `${d.count} items`} for ${money(round2(d.amount * d.times))}, ${money(d.earned)} off.`
+        + (left > 0 ? ` ${left} extra item${left === 1 ? '' : 's'} at regular price.` : '')
+        + (d.overpriced ? ' (A set already cost less than the deal price.)' : '')
+        + (d.capped ? ' (Capped at what the items cost.)' : '') + next;
+    } else {
+      text = `${d.units} of ${d.count} items — add ${moreItems(d.count - d.units)} to get them for ${money(d.amount)}.`;
+    }
+    el.textContent = text;
+    el.className = `threshold-status spend-status ${met ? 'met' : 'unmet'}`;
   }
 
   function renderFreeStatus(d, el) {
