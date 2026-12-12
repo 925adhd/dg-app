@@ -295,6 +295,10 @@
           <input type="checkbox" class="f-taxable" ${data.taxable === false ? '' : 'checked'}>
           Taxable item
         </label>
+        <label class="taxable-toggle" title="Trips the finder suggests always include this item">
+          <input type="checkbox" class="f-must" ${data.mustHave === true ? 'checked' : ''}>
+          Must have
+        </label>
       </div>
     `;
     row.querySelector('.remove-item').addEventListener('click', () => {
@@ -842,6 +846,7 @@
         dg: deals.dg.type !== 'none' ? 0 : num($('.f-dg', row).value),
         mfr: deals.mfr.type !== 'none' ? 0 : num($('.f-mfr', row).value),
         taxable: $('.f-taxable', row).checked,
+        mustHave: $('.f-must', row).checked,
         hidden: row.classList.contains('is-hidden'),
         deals,
       };
@@ -963,10 +968,13 @@
     d.earned = round2(Array.from(d.freeAllocs.values()).reduce((t, v) => t + v, 0));
   }
 
-  function calculate() {
-    const basket = getBasketConfig();
-    const rawItems = readItems().filter((it) => !it.hidden);
-    const spendDeals = readSpendDeals();
+  // `trial` lets the trip finder price a made-up cart without touching the
+  // page: { items, basket, spendDeals, rate }, all read once up front.
+  function calculate(trial) {
+    const basket = trial ? trial.basket : getBasketConfig();
+    const rawItems = trial ? trial.items : readItems().filter((it) => !it.hidden);
+    // Deals pick up per-run results (qualifies, earned…), so each trial gets fresh copies.
+    const spendDeals = trial ? trial.spendDeals.map((d) => ({ ...d })) : readSpendDeals();
 
     const shelfItems = rawItems.map((it) => {
       const unitPrice = it.sale !== null ? it.sale : it.retail;
@@ -1113,7 +1121,7 @@
     const taxableBasis = finalItems.filter((i) => i.taxable).reduce((s, i) => s + i.taxBasisLine, 0);
     const taxableSubtotal = finalItems.filter((i) => i.taxable).reduce((s, i) => s + i.finalLine, 0);
     const nonTaxableSubtotal = finalItems.filter((i) => !i.taxable).reduce((s, i) => s + i.finalLine, 0);
-    const rate = Math.max(0, num(taxRateInput.value));
+    const rate = trial ? trial.rate : Math.max(0, num(taxRateInput.value));
     const tax = round2(taxableBasis * (rate / 100));
 
     // Each taxable line's share of the tax, with rounding pennies landing on
@@ -1362,7 +1370,7 @@
       items: readItems().map((it) => ({
         uid: it.uid, name: it.name, qty: it.qty, retail: $('.f-retail', it.el).value, sale: $('.f-sale', it.el).value,
         dg: $('.f-dg', it.el).value, mfr: $('.f-mfr', it.el).value,
-        taxable: it.taxable, hidden: it.hidden, deals: it.deals,
+        taxable: it.taxable, mustHave: it.mustHave, hidden: it.hidden, deals: it.deals,
       })),
     };
   }
@@ -1374,6 +1382,11 @@
     syncSpendChips();
     try { localStorage.setItem(STORAGE_KEY, JSON.stringify(serializeState())); } catch (e) { /* storage unavailable */ }
     if (notify !== false) document.dispatchEvent(new CustomEvent('calc:change'));
+    // Suggested trips go stale as soon as an item, deal or coupon changes.
+    if (trips.length && !applyingTrip) {
+      clearTrips();
+      showTripStatus('Something changed, so tap Find again for fresh trips.', 'unmet');
+    }
     const result = calculate();
     renderScenarioFlag();
     renderThresholdStatus(result);
@@ -1421,7 +1434,7 @@
         return {
           uid: uniqueUid(it.uid), name: cleanName(it.name), qty: cleanCount(it.qty, 1),
           retail: cleanNumText(it.retail), sale: cleanNumText(it.sale), dg: cleanNumText(it.dg), mfr: cleanNumText(it.mfr),
-          taxable: it.taxable !== false, hidden: it.hidden === true,
+          taxable: it.taxable !== false, mustHave: it.mustHave === true, hidden: it.hidden === true,
           deals: { sale: cleanDeal(deals.sale), dg: cleanDeal(deals.dg), mfr: cleanDeal(deals.mfr) },
         };
       }),
@@ -1685,6 +1698,181 @@
     showScenarioStatus('');
     persistAndRender();
     scenarioNameInput.focus();
+  });
+
+  // ---------- Cheapest trip finder ----------
+  // Prices mixes of the items (none up to each item's Qty, at least one of a
+  // must-have) and keeps the cheapest trip for each number of items. A trip
+  // is shown only if no cheaper trip gets as many items or more, so each
+  // suggestion is "the cheapest way to get this many items".
+  const findTripsBtn = $('#find-trips');
+  const tripStatus = $('#trip-status');
+  const tripList = $('#trip-list');
+  const MAX_TRIPS = 4;
+  const TRY_EVERY_LIMIT = 20000;
+  const SEARCH_BUDGET = 15000;
+  let trips = [];
+  let applyingTrip = false;
+
+  const pause = () => new Promise((resolve) => setTimeout(resolve, 0));
+  const itemCount = (n) => `${n} item${n === 1 ? '' : 's'}`;
+
+  function showTripStatus(text, tone = 'met') {
+    tripStatus.hidden = !text;
+    tripStatus.textContent = text || '';
+    tripStatus.className = `threshold-status ${tone}`;
+  }
+
+  function clearTrips() {
+    trips = [];
+    tripList.innerHTML = '';
+  }
+
+  async function findTrips() {
+    const named = readItems().map((it, i) => ({ ...it, name: it.name || `Item ${i + 1}` }));
+    const all = named.filter((it) => it.retail > 0 || (it.sale !== null && it.sale > 0));
+    clearTrips();
+    if (!all.length) { showTripStatus('Add items with prices first.', 'unmet'); return; }
+
+    const trial = { basket: getBasketConfig(), spendDeals: readSpendDeals(), rate: Math.max(0, num(taxRateInput.value)) };
+    const lo = all.map((it) => (it.mustHave ? 1 : 0));
+    const hi = all.map((it) => it.qty);
+    const best = new Map(); // item count -> cheapest trip found
+    const cache = new Map(); // quantities -> total
+
+    const priceOf = (qtys) => {
+      const key = qtys.join(',');
+      if (cache.has(key)) return cache.get(key);
+      const items = [];
+      let units = 0;
+      qtys.forEach((q, i) => { if (q > 0) { items.push({ ...all[i], qty: q }); units += q; } });
+      let total = Infinity;
+      if (units) {
+        const r = calculate({ ...trial, items });
+        total = r.total;
+        const prev = best.get(units);
+        if (!prev || total < prev.total) best.set(units, { total, saved: r.totalSaved, units, qtys: qtys.slice() });
+      }
+      cache.set(key, total);
+      return total;
+    };
+
+    findTripsBtn.disabled = true;
+    showTripStatus('Searching…');
+    await pause();
+    const combos = hi.reduce((n, h, i) => n * (h - lo[i] + 1), 1);
+    const triedEvery = combos <= TRY_EVERY_LIMIT;
+    try {
+      if (triedEvery) {
+        const q = lo.slice();
+        for (let n = 0; n < combos; n += 1) {
+          priceOf(q);
+          for (let i = 0; i < q.length; i += 1) {
+            if (q[i] < hi[i]) { q[i] += 1; break; }
+            q[i] = lo[i];
+          }
+          if (n % 1000 === 999) await pause();
+        }
+      } else {
+        // Too many mixes to try them all: from many starting carts, add or
+        // drop one unit at a time while it helps, for several trade-offs
+        // between a lower total and more items. Seeded, so the same list
+        // always gives the same suggestions.
+        let seed = 925;
+        const rand = () => { seed = (seed * 1103515245 + 12345) % 2147483648; return seed / 2147483648; };
+        const starts = [lo.slice(), hi.slice()];
+        for (let s = 0; s < 10; s += 1) starts.push(lo.map((l, i) => l + Math.floor(rand() * (hi[i] - l + 1))));
+        const unitsOf = (q) => q.reduce((t, v) => t + v, 0);
+        outer:
+        for (const perItem of [0, 0.1, 0.25, 0.5, 1, 2, 4]) {
+          const score = (q) => priceOf(q) - perItem * unitsOf(q);
+          for (const start of starts) {
+            let cur = start.slice();
+            let curScore = score(cur);
+            let improved = true;
+            while (improved) {
+              improved = false;
+              for (let i = 0; i < cur.length; i += 1) {
+                for (const step of [1, -1]) {
+                  const v = cur[i] + step;
+                  if (v < lo[i] || v > hi[i]) continue;
+                  const next = cur.slice();
+                  next[i] = v;
+                  const s = score(next);
+                  if (s < curScore - 0.004) { cur = next; curScore = s; improved = true; }
+                }
+              }
+              if (cache.size >= SEARCH_BUDGET) break outer;
+            }
+            await pause();
+          }
+        }
+      }
+    } finally {
+      findTripsBtn.disabled = false;
+    }
+
+    const ranked = Array.from(best.values()).sort((a, b) => a.total - b.total || b.units - a.units);
+    let most = 0;
+    ranked.forEach((t) => {
+      if (t.units <= most || trips.length >= MAX_TRIPS) return;
+      most = t.units;
+      trips.push({
+        ...t,
+        uids: all.map((it) => it.uid),
+        items: all.map((it, i) => ({ uid: it.uid, name: it.name, qty: t.qtys[i] })).filter((it) => it.qty > 0),
+      });
+    });
+    renderTrips();
+    if (!trips.length) { showTripStatus('No trip found — check that items have prices.', 'unmet'); return; }
+    showTripStatus((triedEvery ? `Tried all ${combos.toLocaleString()} mixes.` : `Too many mixes to try them all, so these are the best of ${cache.size.toLocaleString()} tried.`)
+      + ' Tap a trip to put it on the calculator.');
+  }
+
+  function renderTrips() {
+    tripList.innerHTML = '';
+    trips.forEach((t, n) => {
+      const li = document.createElement('li');
+      li.className = 'scenario-row';
+      li.dataset.n = n;
+      li.innerHTML = `
+        <button type="button" class="scenario-open">
+          <span class="scenario-title"><span class="scenario-name"></span><span class="scenario-flag"></span></span>
+          <span class="scenario-meta"></span>
+        </button>
+      `;
+      // Item names are set as text, never markup.
+      $('.scenario-name', li).textContent = `${money(t.total)} for ${itemCount(t.units)}`
+        + (t.units > 1 ? ` (${money(t.total / t.units)} each)` : '');
+      $('.scenario-meta', li).textContent = t.items.map((it) => (it.qty > 1 ? `${it.name} ×${it.qty}` : it.name)).join(', ')
+        + (t.saved > 0 ? ` · saves ${money(t.saved)}` : '');
+      tripList.appendChild(li);
+    });
+  }
+
+  findTripsBtn.addEventListener('click', findTrips);
+
+  tripList.addEventListener('click', async (e) => {
+    const li = e.target.closest('.scenario-row');
+    const trip = li && trips[Number(li.dataset.n)];
+    if (!trip) return;
+    if (!await okToLeave('Using this trip changes which items are hidden and their quantities.')) return;
+    const want = new Map(trip.items.map((it) => [it.uid, it.qty]));
+    const inSearch = new Set(trip.uids);
+    $$('.item-row', itemsList).forEach((row) => {
+      if (!inSearch.has(row.dataset.uid)) return;
+      const qty = want.get(row.dataset.uid);
+      if (qty) $('.f-qty', row).value = qty;
+      setItemHidden(row, !qty);
+    });
+    applyingTrip = true;
+    try { persistAndRender(); } finally { applyingTrip = false; }
+    $$('.scenario-row', tripList).forEach((row) => {
+      const on = row === li;
+      row.classList.toggle('is-active', on);
+      $('.scenario-flag', row).textContent = on ? 'On the calculator' : '';
+    });
+    showTripStatus('That trip is on the calculator, with the other items hidden. Save it as a scenario to keep it.');
   });
 
   // ---------- Google Sheet sync hooks (used by bought.js) ----------
