@@ -1036,15 +1036,13 @@
       // Manufacturer slot — deferred until after the basket coupon and never
       // counts toward its threshold (same as the plain manufacturer field).
       const mfrDeal = it.deals.mfr;
-      const mfrDealRaw = round2(computeDealDiscount(mfrDeal, unitPrice, it.qty, lineSale));
       const mfrDealLabel = describeDeal(mfrDeal, dealCycles(mfrDeal, it.qty), 'mfr');
-      const mfrDealPending = mfrDeal.type !== 'none' ? mfrDealRaw : 0;
 
       return {
         ...it,
         dgDealApplied: round2(dgDealApplied), dgDealCapped, dgDealLabel,
         dgFieldApplied: round2(dgFieldApplied), dgFieldCapped,
-        mfrDealPending, mfrDealLabel,
+        mfrDealLabel,
         base,
       };
     });
@@ -1084,9 +1082,16 @@
       // even though you only pay the discounted amount out of pocket.
       const taxBasisLine = afterBasket;
 
+      // The register values a manufacturer deal (e.g. Buy 1 Get 1 Free) at
+      // each unit's price after every store discount, not its shelf price.
+      const mfrDeal = it.deals.mfr;
+      const mfrDealPending = mfrDeal.type !== 'none' && it.qty > 0
+        ? round2(computeDealDiscount(mfrDeal, round2(afterBasket / it.qty), it.qty, Infinity))
+        : 0;
+
       let remaining = afterBasket;
-      const mfrDealApplied = Math.min(it.mfrDealPending, remaining);
-      const mfrDealCapped = it.mfrDealPending > remaining;
+      const mfrDealApplied = Math.min(mfrDealPending, remaining);
+      const mfrDealCapped = mfrDealPending > remaining;
       remaining = Math.max(0, remaining - mfrDealApplied);
 
       const mfrFieldApplied = Math.min(it.mfr, remaining);
