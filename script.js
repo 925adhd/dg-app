@@ -1709,8 +1709,8 @@
   const tripStatus = $('#trip-status');
   const tripList = $('#trip-list');
   const MAX_TRIPS = 4;
-  const TRY_EVERY_LIMIT = 20000;
-  const SEARCH_BUDGET = 15000;
+  const TRY_EVERY_LIMIT = 60000;
+  const SEARCH_BUDGET = 40000;
   let trips = [];
   let applyingTrip = false;
 
@@ -1737,24 +1737,33 @@
     const trial = { basket: getBasketConfig(), spendDeals: readSpendDeals(), rate: Math.max(0, num(taxRateInput.value)) };
     const lo = all.map((it) => (it.mustHave ? 1 : 0));
     const hi = all.map((it) => it.qty);
+    // With a basket coupon picked, every trip has to reach it.
+    const needsBasket = trial.basket.enabled && trial.basket.threshold > 0;
     const best = new Map(); // item count -> cheapest trip found
-    const cache = new Map(); // quantities -> total
+    const cache = new Map(); // quantities -> cost
 
+    // A trip's cost for ranking. One that misses the basket coupon is never
+    // kept, and costs far more, less the closer it gets to the minimum, so
+    // the search for long lists still climbs toward trips that reach it.
     const priceOf = (qtys) => {
       const key = qtys.join(',');
       if (cache.has(key)) return cache.get(key);
       const items = [];
       let units = 0;
       qtys.forEach((q, i) => { if (q > 0) { items.push({ ...all[i], qty: q }); units += q; } });
-      let total = Infinity;
+      let cost = Infinity;
       if (units) {
         const r = calculate({ ...trial, items });
-        total = r.total;
-        const prev = best.get(units);
-        if (!prev || total < prev.total) best.set(units, { total, saved: r.totalSaved, units, qtys: qtys.slice() });
+        cost = r.total;
+        if (needsBasket && !r.qualifies) {
+          cost += 1000 + (trial.basket.threshold - r.thresholdSubtotal);
+        } else {
+          const prev = best.get(units);
+          if (!prev || r.total < prev.total) best.set(units, { total: r.total, saved: r.totalSaved, units, qtys: qtys.slice() });
+        }
       }
-      cache.set(key, total);
-      return total;
+      cache.set(key, cost);
+      return cost;
     };
 
     findTripsBtn.disabled = true;
@@ -1771,41 +1780,61 @@
             if (q[i] < hi[i]) { q[i] += 1; break; }
             q[i] = lo[i];
           }
-          if (n % 1000 === 999) await pause();
+          if (n % 2000 === 1999) {
+            showTripStatus(`Searching… ${Math.floor((n / combos) * 100)}%`);
+            await pause();
+          }
         }
       } else {
-        // Too many mixes to try them all: from many starting carts, add or
-        // drop one unit at a time while it helps, for several trade-offs
-        // between a lower total and more items. Seeded, so the same list
-        // always gives the same suggestions.
+        // Too many mixes to try them all. From many starting carts, keep
+        // adding, dropping or swapping one unit while it helps, for several
+        // trade-offs between a lower total and more items. Then try swaps on
+        // the best trip for each item count (a swap keeps the count). Seeded,
+        // so the same list always gives the same suggestions.
         let seed = 925;
         const rand = () => { seed = (seed * 1103515245 + 12345) % 2147483648; return seed / 2147483648; };
         const starts = [lo.slice(), hi.slice()];
-        for (let s = 0; s < 10; s += 1) starts.push(lo.map((l, i) => l + Math.floor(rand() * (hi[i] - l + 1))));
+        for (let s = 0; s < 12; s += 1) starts.push(lo.map((l, i) => l + Math.floor(rand() * (hi[i] - l + 1))));
         const unitsOf = (q) => q.reduce((t, v) => t + v, 0);
-        outer:
-        for (const perItem of [0, 0.1, 0.25, 0.5, 1, 2, 4]) {
-          const score = (q) => priceOf(q) - perItem * unitsOf(q);
-          for (const start of starts) {
-            let cur = start.slice();
-            let curScore = score(cur);
-            let improved = true;
-            while (improved) {
-              improved = false;
-              for (let i = 0; i < cur.length; i += 1) {
-                for (const step of [1, -1]) {
-                  const v = cur[i] + step;
-                  if (v < lo[i] || v > hi[i]) continue;
-                  const next = cur.slice();
-                  next[i] = v;
-                  const s = score(next);
-                  if (s < curScore - 0.004) { cur = next; curScore = s; improved = true; }
-                }
-              }
-              if (cache.size >= SEARCH_BUDGET) break outer;
+        const outOfBudget = () => cache.size >= SEARCH_BUDGET;
+        // Every cart one step away: one unit more or less of an item, or one
+        // unit of an item traded for one unit of another.
+        const neighbours = (q) => {
+          const out = [];
+          for (let i = 0; i < q.length; i += 1) {
+            if (q[i] < hi[i]) { const n = q.slice(); n[i] += 1; out.push(n); }
+            if (q[i] > lo[i]) { const n = q.slice(); n[i] -= 1; out.push(n); }
+            for (let j = 0; j < q.length; j += 1) {
+              if (i === j || q[i] >= hi[i] || q[j] <= lo[j]) continue;
+              const n = q.slice(); n[i] += 1; n[j] -= 1; out.push(n);
             }
-            await pause();
           }
+          return out;
+        };
+        const climb = async (start, score, keepCount) => {
+          let cur = start;
+          let curScore = score(cur);
+          let improved = true;
+          while (improved && !outOfBudget()) {
+            improved = false;
+            for (const next of neighbours(cur)) {
+              if (keepCount && unitsOf(next) !== unitsOf(cur)) continue;
+              const s = score(next);
+              if (s < curScore - 0.004) { cur = next; curScore = s; improved = true; break; }
+            }
+          }
+          showTripStatus(`Searching… ${Math.min(99, Math.floor((cache.size / SEARCH_BUDGET) * 100))}%`);
+          await pause();
+        };
+        for (const perItem of [0, 0.1, 0.25, 0.5, 1, 2, 4]) {
+          for (const start of starts) {
+            if (outOfBudget()) break;
+            await climb(start.slice(), (q) => priceOf(q) - perItem * unitsOf(q), false);
+          }
+        }
+        for (const t of Array.from(best.values())) {
+          if (outOfBudget()) break;
+          await climb(t.qtys.slice(), priceOf, true);
         }
       }
     } finally {
@@ -1824,8 +1853,13 @@
       });
     });
     renderTrips();
-    if (!trips.length) { showTripStatus('No trip found — check that items have prices.', 'unmet'); return; }
-    showTripStatus((triedEvery ? `Tried all ${combos.toLocaleString()} mixes.` : `Too many mixes to try them all, so these are the best of ${cache.size.toLocaleString()} tried.`)
+    if (!trips.length) {
+      showTripStatus(needsBasket
+        ? `No mix of your items reaches $${trial.basket.threshold.toFixed(2)} for the ${trial.basket.label} coupon (counted after sale prices and store deals). Add items or raise a Qty.`
+        : 'No trip found — check that items have prices.', 'unmet');
+      return;
+    }
+    showTripStatus((needsBasket ? `Every trip uses ${trial.basket.label}. ` : '') + (triedEvery ? `Tried all ${combos.toLocaleString()} mixes.` : `Too many mixes to try them all, so these are the best of ${cache.size.toLocaleString()} tried.`)
       + ' Tap a trip to put it on the calculator.');
   }
 
